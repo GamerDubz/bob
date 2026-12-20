@@ -118,3 +118,26 @@ It starts the server, lists the tools and calls each one with real scripts (a sy
 near-miss warning, exports, renders, batches, a timeout, a cancel), and checks the Windows path
 handling.
 It uses `$BOB`, or `bob` on `PATH`, or `dist/bob-linux-x86_64`. `bench/tests.sh` runs it too.
+
+## Optional persistent session
+
+From a source checkout with Python 3.11+ and a Bob binary that implements `bob session`:
+
+```sh
+BOB=/path/to/bob python3 tools/mcp/bob-mcp.py --session
+```
+
+The default installed file-based server above is unchanged. This mode uses a separate private
+scene per server process, orders calls as received, and disables script filesystem imports. It
+exposes four tools: `bob_eval` (including isolated queries), `bob_inspect`, `bob_history`, and
+`bob_export` (GLB, OBJ, STL as embedded bytes). These tools accept no file paths. Pass a revision
+when an edit or export depends on the version you inspected. Tool errors from a rejected edit
+include the unchanged revision; a child timeout closes the session and requires a new process.
+
+A cancelled queued operation is skipped. After an operation starts, cancellation suppresses its
+reply but does not stop Bob or undo a change that may already have completed. Inspect the
+revision before proceeding if you cancelled an active edit. The queue accepts at most 16 waiting
+calls. Disconnecting closes the process and discards the scene.
+
+Run `python3 tools/mcp/test_session_mcp.py` for the stdio contract tests with a controlled peer. On
+Linux set `BOB_SESSION_TEST` to a native build with session support to run the same protocol against Bob.
