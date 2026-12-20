@@ -58,10 +58,10 @@ def check(cond, what):
 
 
 class Client:
-    def __init__(self, env=None, cwd=None):
+    def __init__(self, env=None, cwd=None, server_args=()):
         e = dict(os.environ)
         e.update(env or {})
-        self.p = subprocess.Popen([sys.executable, SERVER], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        self.p = subprocess.Popen([sys.executable, SERVER, *server_args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE, env=e, cwd=cwd)
         self.q = queue.Queue()
         self.next_id = 0
@@ -102,6 +102,8 @@ class Client:
     def close(self):
         self.p.stdin.close()
         self.p.wait(10)
+        self.p.stdout.close()
+        self.p.stderr.close()
 
 
 def clip(s, n=400):

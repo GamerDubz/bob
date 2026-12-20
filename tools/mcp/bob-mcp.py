@@ -9,6 +9,8 @@ runs through Docker or WSL; this server finds it the same way (bob.cmd on Window
 Both protocol eras are served: the stateless 2026-07-28 revision (server/discover, version in
 each request's _meta) and the initialize handshake of 2025-11-25 and earlier.
 
+Use --session from a source checkout for an isolated, persistent scene (Python 3.11+).
+
 Environment:
   BOB              path to the bob command (default: bob on PATH)
   BOB_MCP_DIR      default working directory for relative paths (default: the server's
@@ -28,6 +30,7 @@ import sys
 import threading
 import time
 import zlib
+from queue import Full, Queue
 from itertools import accumulate
 
 SERVER_VERSION = "0.1.0"
@@ -784,7 +787,7 @@ class Job:
         send({"jsonrpc": "2.0", "method": "notifications/progress", "params": p})
 
 
-def call_tool(job, params):
+def call_tool(job, params, session=None):
     rid = job.rid
     name = params.get("name")
     args = params.get("arguments") or {}
@@ -793,7 +796,10 @@ def call_tool(job, params):
             return
         if not isinstance(args, dict):
             raise ToolError("arguments must be an object")
-        content, failed = HANDLERS[name](args, job)
+        if session is None:
+            content, failed = HANDLERS[name](args, job)
+        else:
+            content, failed = session.call(name, args)
         res = {"content": content, "isError": failed}
     except Cancelled:
         return
@@ -813,7 +819,30 @@ def capabilities():
     return {"tools": {"listChanged": False}}
 
 
-def handle(msg):
+class SessionDispatch:
+    def __init__(self, session, adapter):
+        self.adapter = adapter
+        self.session = session
+        self.queue = Queue(maxsize=16)
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        while True:
+            job, params = self.queue.get()
+            call_tool(job, params, self)
+
+    def call(self, name, args):
+        return self.adapter.call(self.session, name, args)
+
+    def enqueue(self, job, params):
+        try:
+            self.queue.put_nowait((job, params))
+        except Full:
+            return False
+        return True
+
+
+def handle(msg, session=None):
     if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
         error(msg.get("id") if isinstance(msg, dict) else None, -32600, "Invalid Request")
         return
@@ -840,6 +869,10 @@ def handle(msg):
     if version is not None and version not in SUPPORTED:
         error(rid, -32022, "Unsupported protocol version", {"supported": SUPPORTED, "requested": version})
         return
+    instructions = INSTRUCTIONS if session is None else (
+        "Edit one private scene in order. Check revisions before exporting. Script imports are disabled."
+    )
+    cache = {"ttlMs": 3600000, "cacheScope": "public"} if session is None else {}
     if method == "initialize":
         asked = params.get("protocolVersion")
         result(
@@ -848,7 +881,7 @@ def handle(msg):
                 "protocolVersion": asked if asked in LEGACY else LEGACY[0],
                 "capabilities": capabilities(),
                 "serverInfo": {"name": "bob", "title": "Bob", "version": SERVER_VERSION},
-                "instructions": INSTRUCTIONS,
+                "instructions": instructions,
             },
         )
     elif method == "server/discover":
@@ -857,23 +890,37 @@ def handle(msg):
             {
                 "supportedVersions": SUPPORTED,
                 "capabilities": capabilities(),
-                "instructions": INSTRUCTIONS,
-                "ttlMs": 3600000,
-                "cacheScope": "public",
+                "instructions": instructions,
+                **cache,
             },
         )
     elif method == "ping":
         result(rid, {})
     elif method == "tools/list":
-        result(rid, {"tools": TOOLS, "ttlMs": 3600000, "cacheScope": "public"})
+        tools = TOOLS if session is None else list(session.adapter.TOOLS.values())
+        result(rid, {"tools": tools, **cache})
     elif method == "tools/call":
-        if params.get("name") not in HANDLERS:
-            error(rid, -32602, "Unknown tool: %s" % params.get("name"))
-            return
+        name = params.get("name")
+        if session is None:
+            if not isinstance(name, str) or name not in HANDLERS:
+                error(rid, -32602, "Unknown tool: %s" % name)
+                return
+        else:
+            try:
+                session.adapter.validate(name, params.get("arguments", {}))
+            except ValueError as exc:
+                error(rid, -32602, str(exc))
+                return
         token = meta.get("progressToken") if isinstance(meta, dict) else None
         job = Job(rid, token)
         with _jobs_lock:
             _jobs[rid] = job
+        if session is not None:
+            if not session.enqueue(job, params):
+                with _jobs_lock:
+                    _jobs.pop(rid, None)
+                result(rid, {"content": [text("Session queue is full")], "isError": True})
+            return
         try:
             threading.Thread(target=call_tool, args=(job, params), daemon=True).start()
         except RuntimeError:
@@ -891,20 +938,47 @@ def main():
     if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help", "--version"):
         print(__doc__.strip() if sys.argv[1] != "--version" else SERVER_VERSION)
         return
+    if sys.argv[1:] == ["--session"]:
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+        import bob_mcp
+        from bob_client import BobError, Session
+
+        try:
+            with Session(timeout=timeout_for(120)) as backend:
+                serve(SessionDispatch(backend, bob_mcp))
+        except BobError as exc:
+            log("could not start Bob session: %s" % exc)
+            return 1
+        return 0
+
     cmd, mode = find_bob()
     log("bob is %s (%s); working directory %s" % (" ".join(cmd) if cmd else "NOT FOUND", mode, default_dir()))
-    for line in iter(sys.stdin.buffer.readline, b""):
+    serve()
+
+
+def serve(session=None):
+    stream = sys.stdin.buffer
+    limit = 4 * 1024 * 1024
+    while True:
+        line = stream.readline(limit + 1) if session is not None else stream.readline()
+        if not line:
+            break
+        if session is not None and len(line) > limit:
+            while line and not line.endswith(b"\n"):
+                line = stream.readline(limit + 1)
+            error(None, -32700, "Session request exceeds 4 MiB")
+            continue
         line = line.strip()
         if not line:
             continue
         try:
             msg = json.loads(line.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
+        except (ValueError, UnicodeDecodeError, RecursionError):
             error(None, -32700, "Parse error")
             continue
         for m in msg if isinstance(msg, list) else [msg]:
             try:
-                handle(m)
+                handle(m, session)
             except Exception as e:
                 log("error handling message: %r" % (e,))
                 if isinstance(m, dict) and "id" in m and m.get("method"):
@@ -919,4 +993,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
