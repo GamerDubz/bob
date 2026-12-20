@@ -78,6 +78,8 @@ into one mesh with `bob eval --scene --out model.3mf script.pipe`. This writes m
 `units("mm")` (or the default metres), with the original Z-up placement and base display colours.
 It does not assign printer materials, repair self-intersections, place parts on a bed, or slice
 the model.
+See [the optional Bambu Studio project companion](docs/BAMBU_PROJECT.md) to keep two filament slots
+and an infill modifier from an existing local slicer template.
 
 **5. Change it by asking.** "Make the mug blue and the handle thicker." The agent edits the script
 and Bob rebuilds it, usually in well under a second. To edit by hand, open the GLB in Blender; Bob's add-on
