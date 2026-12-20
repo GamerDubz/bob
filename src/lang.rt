@@ -3813,7 +3813,7 @@ Look: mat("preset"|color=(r,g,b),metallic=,roughness=) (more: materials), preset
  light("area"|"point"|"spot"|"sun",at=,look=|dir=,power=W,size=) camera(at,look,fov=40) render(size=(w,h),spp=32) (more: scene)
  Defaults: a studio rig, a camera framing the parts, ground under the lowest part.
 Check: bob eval --json f.pipe (per part: watertight, volume, bbox, components if not 1, genus if not 0; warnings)
- Look: --preview --render f.png. Final: --render f.png --out f.glb|.stl|.obj|.3mf
+ Look: --preview --render f.png. Final: --render f.png --out f.glb|.stl|.obj|.3mf|.step
 Pitfalls: cyl(1,2) spans z -1..1 (z0=0 stands it on z=0). A cutter must pass right through or it leaves a skin.
  Solids touching only along an edge are not watertight: overlap them. Cut a hollow body's cavity after adding a handle.
  After add or cut, round shapes can shade faceted: end with | smooth().
@@ -3871,13 +3871,14 @@ deform(bend|twist|taper,axis=z,angle=45) (taper: factor=0.5) deform(curve,path=[
 solidify(t,offset=-1,open_top=false) subsurf(levels,crease=0); bevel(vertical) rounds a prism's inner corners too
 Sculta names work too: cube cylinder uvsphere tube_cyl lathe prism ngon helix text translate rotate chamfer hollow subdivide union subtract difference material instance remove unit rad lamp sky settings, radius= segments= width=...
 @cli
-bob eval [--json|--full] [--strict|--no-strict] [--out f.glb|.stl|.obj|.3mf]... [--render f.png|.gif|.y4m] [--preview] [--scene] [--spp N] [--size WxH] [--frames N] [--fps F] [--set name=value]... [script|-]
-bob eval [options] [--out-dir DIR] [--ext glb|stl|obj|3mf|png]... [--variant "a=1;b=2"]... a.pipe b.pipe ...   bob render --out f.png|.gif|.y4m [options] script   bob inspect f.stl|f.obj   bob spec [topic]   bob version
+bob eval [--json|--full] [--strict|--no-strict] [--out f.glb|.stl|.obj|.3mf|.step]... [--render f.png|.gif|.y4m] [--preview] [--scene] [--spp N] [--size WxH] [--frames N] [--fps F] [--set name=value]... [script|-]
+bob eval [options] [--out-dir DIR] [--ext glb|stl|obj|3mf|step|png]... [--variant "a=1;b=2"]... a.pipe b.pipe ...   bob render --out f.png|.gif|.y4m [options] script   bob inspect f.stl|f.obj   bob spec [topic]   bob version
  --json: {"ok","elapsed_ms","parts":{name:{faces,watertight,volume,bbox_min,bbox_max}}} to 4 digits; a part adds components if not 1, genus if not 0,
   material if set, boundary_edges, non_manifold_edges, open_at if leaky; then lights, warnings, log, written, render if any. Error: {"ok":false,"error":"line L col C: ..."}
  volume(p) and bbox(p) return numbers; section(part,z), clearance(a,b), print(...) write to "log"
  --full: every field (verts tris surface_area eval_ms), exact. --out writes the last part, --scene all (GLB keeps lights, camera). --preview: 400 px, 8 spp
  3MF: named closed meshes, Z up, positions converted from script units into millimetres; one display colour per part, no slicer settings
+ STEP (.step or .stp): flat planar B-reps of the existing mesh triangles, in millimetres; no inferred curved surfaces
  --no-strict builds a self-crossing extrude2d/revolve outline with a warning instead of an error
  --set w=2 (or "w=2;top=\"steel\""): the value, any expression, replaces the script's first top-level w = ...; an unknown name is an error
  Batch: several scripts, --out-dir, --ext or --variant run each script (and each variant: the --variant sets on top of --set) in one process,

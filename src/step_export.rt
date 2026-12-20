@@ -1,0 +1,210 @@
+// Writes the mesh as a planar AP214 B-rep. Adjacent triangles share each topological edge.
+use crate::at::{At, AtMut};
+use crate::conv::{Strict, ToU32};
+use crate::math::*;
+use crate::mesh::Mesh;
+use crate::text::{st, Sep};
+
+const BYTE_LIMIT: usize = 32 * 1024 * 1024;
+const TRIANGLE_LIMIT: usize = 40000;
+// The interchange header declares 10^-6 mm positional uncertainty.
+const ACCURACY: Real = Real(1e-6);
+
+fn scalar(v: Real) -> String {
+    let s = cat!(v);
+    if s.contains('.') || s.contains('E') || s.contains('e') {
+        s.replace('e', "E")
+    } else {
+        cat!(s, ".")
+    }
+}
+
+fn xyz(p: V3) -> String {
+    cat!("(", scalar(p.x), ",", scalar(p.y), ",", scalar(p.z), ")")
+}
+
+#[derive(Drop)]
+struct Writer {
+    data: String,
+    next: usize,
+}
+
+impl Writer {
+    fn entity(&mut self, text: String) -> usize {
+        let id = self.next;
+        self.next = id.plus(1);
+        if self.data.len() <= BYTE_LIMIT {
+            put!(self.data, "#", id, "=", text, ";\n");
+        }
+        id
+    }
+
+    fn direction(&mut self, d: V3) -> usize {
+        self.entity(cat!("DIRECTION('',", xyz(d.norm()), ")"))
+    }
+}
+
+// Path halving keeps edge-connected face groups cheap to find.
+fn root(parents: &mut Vec<usize>, mut i: usize) -> usize {
+    loop {
+        let p = *parents.at(i);
+        if p == i {
+            return i;
+        }
+        *parents.at_mut(i) = *parents.at(p);
+        i = p;
+    }
+}
+
+fn edges(tris: &Vec<[u32; 3]>) -> Vec<u64> {
+    let mut keys = Vec::with_capacity(tris.len().times(3));
+    for &[a, b, c] in tris {
+        for [u, v] in [[a, b], [b, c], [c, a]] {
+            keys.push(pkey(u.min(v), u.max(v)));
+        }
+    }
+    keys
+}
+
+fn body(w: &mut Writer, name: &str, mesh: &Mesh, mm: Real, remaining: &mut usize) -> Result<usize, String> {
+    if name.bytes().any(|c| c < b' ' || c > b'~' || c == b'\\') {
+        return Err(st("STEP: use a printable ASCII part name without backslashes"));
+    }
+    let (mut vertices, tris) = mesh.tri_mesh();
+    if tris.is_empty() {
+        return Err(cat!("STEP: no triangles in ", name));
+    }
+    if tris.len() > *remaining || vertices.len() > TRIANGLE_LIMIT.times(3) {
+        return Err(st("STEP: model exceeds the triangle or vertex budget"));
+    }
+    *remaining -= tris.len();
+    for p in vertices.iter_mut() {
+        *p = p.mul(mm);
+        for c in [p.x, p.y, p.z] {
+            if !c.is_finite() || c.abs() > rl(1000000.0) {
+                return Err(cat!("STEP: coordinates must be finite and within ±1000000 mm in ", name));
+            }
+        }
+    }
+    if !kernel::is_closed(&tris, vertices.len().u32()) {
+        return Err(cat!("STEP: need a closed consistently wound shell in ", name));
+    }
+
+    let origin = *vertices.at(0);
+    let mut volume6 = rl(0.0);
+    for &[a, b, c] in &tris {
+        let p = *vertices.at(a as usize);
+        let q = *vertices.at(b as usize);
+        let r = *vertices.at(c as usize);
+        let u = q.sub(p);
+        let v = r.sub(p);
+        let normal = u.cross(v);
+        let longest = fmax(u.len(), fmax(v.len(), r.sub(q).len()));
+        if normal.len() <= longest * ACCURACY {
+            return Err(cat!("STEP: triangle altitude must exceed 0.000001 mm in ", name));
+        }
+        volume6 += p.sub(origin).dot(normal);
+    }
+    if !volume6.is_finite() || volume6 <= rl(0.0) {
+        return Err(cat!("STEP: need positive volume in ", name));
+    }
+
+    let mut points = Vec::with_capacity(vertices.len());
+    for p in &vertices {
+        let point = w.entity(cat!("CARTESIAN_POINT('',", xyz(*p), ")"));
+        let vertex = w.entity(cat!("VERTEX_POINT('',#", point, ")"));
+        points.push((point, vertex));
+    }
+    let keys = edges(&tris);
+    let order = sort_order(&keys);
+    let mut ids = vec![0usize; keys.len()];
+    let mut parents = iota(tris.len());
+    let mut shells = tris.len();
+    let mut pos = 0;
+    while pos < order.len() {
+        let i = *order.at(pos);
+        let j = *order.at(pos.plus(1));
+        let key = *keys.at(i);
+        // is_closed establishes that each pair is between oppositely wound faces.
+        let a = (key >> 32) as usize;
+        let b = (key & 0xffff_ffff) as usize;
+        let d = vertices.at(b).sub(*vertices.at(a));
+        let direction = w.direction(d);
+        let vec = w.entity(cat!("VECTOR('',#", direction, ",", scalar(d.len()), ")"));
+        let line = w.entity(cat!("LINE('',#", points.at(a).0, ",#", vec, ")"));
+        let id = w.entity(cat!("EDGE_CURVE('',#", points.at(a).1, ",#", points.at(b).1, ",#", line, ",.T.)"));
+        *ids.at_mut(i) = id;
+        *ids.at_mut(j) = id;
+        let from = root(&mut parents, i / 3);
+        let to = root(&mut parents, j / 3);
+        if from != to {
+            *parents.at_mut(from) = to;
+            shells = shells.minus(1);
+        }
+        pos = pos.plus(2);
+    }
+    if shells != 1 {
+        return Err(cat!("STEP: need one edge-connected shell in ", name));
+    }
+
+    let mut faces = String::new();
+    for (i, &[a, b, c]) in tris.iter().enumerate() {
+        let mut ring = String::new();
+        for (k, [u, v]) in [[a, b], [b, c], [c, a]].into_iter().enumerate() {
+            let sense = if u < v { ".T." } else { ".F." };
+            let edge = *ids.at(i.times(3).plus(k));
+            let id = w.entity(cat!("ORIENTED_EDGE('',*,*,#", edge, ",", sense, ")"));
+            put!(ring, Sep, "#", id);
+        }
+        let path = w.entity(cat!("EDGE_LOOP('',(", ring, "))"));
+        let bound = w.entity(cat!("FACE_OUTER_BOUND('',#", path, ",.T.)"));
+        let p = *vertices.at(a as usize);
+        let u = vertices.at(b as usize).sub(p);
+        let v = vertices.at(c as usize).sub(p);
+        let normal = w.direction(u.cross(v));
+        let x = w.direction(u);
+        let axes = w.entity(cat!("AXIS2_PLACEMENT_3D('',#", points.at(a as usize).0, ",#", normal, ",#", x, ")"));
+        let plane = w.entity(cat!("PLANE('',#", axes, ")"));
+        let face = w.entity(cat!("ADVANCED_FACE('',(#", bound, "),#", plane, ",.T.)"));
+        put!(faces, Sep, "#", face);
+        if w.data.len() > BYTE_LIMIT {
+            return Err(st("STEP: model exceeds 32 MiB"));
+        }
+    }
+    let shell = w.entity(cat!("CLOSED_SHELL('',(", faces, "))"));
+    Ok(w.entity(cat!("MANIFOLD_SOLID_BREP('", name.replace('\'', "''"), "',#", shell, ")")))
+}
+
+pub fn encode(parts: &Vec<(&str, &Mesh)>, unit: &str) -> Result<Vec<u8>, String> {
+    if parts.is_empty() {
+        return Err(st("STEP: no parts"));
+    }
+    let mm = crate::lang::millimetres_per_unit(unit).ok_or_else(|| cat!("STEP: unknown unit ", unit))?;
+    let header = "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('Faceted solids'),'2;1');\n\
+        FILE_NAME('model.step','1970-01-01T00:00:00',('Bob'),('Bob'),'Bob','Bob','');\n\
+        FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n\
+        #1=APPLICATION_CONTEXT('automotive design');\n#2=PRODUCT_CONTEXT('',#1,'mechanical');\n\
+        #3=PRODUCT('model','model','',(#2));\n#4=PRODUCT_DEFINITION_FORMATION('','',#3);\n\
+        #5=PRODUCT_DEFINITION_CONTEXT('part definition',#1,'design');\n\
+        #6=PRODUCT_DEFINITION('design','',#4,#5);\n#7=PRODUCT_DEFINITION_SHAPE('','',#6);\n\
+        #8=(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));\n\
+        #9=(NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.));\n\
+        #10=(NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT());\n\
+        #11=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-6),#8,'distance_accuracy_value','');\n\
+        #12=(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#11)) \
+        GLOBAL_UNIT_ASSIGNED_CONTEXT((#8,#9,#10)) REPRESENTATION_CONTEXT('','3D'));\n";
+    let mut w = Writer { data: st(header), next: 13 };
+    let mut remaining = TRIANGLE_LIMIT;
+    let mut solids = String::new();
+    for &(name, mesh) in parts {
+        let id = body(&mut w, name, mesh, mm, &mut remaining)?;
+        put!(solids, Sep, "#", id);
+    }
+    let rep = w.entity(cat!("ADVANCED_BREP_SHAPE_REPRESENTATION('',(", solids, "),#12)"));
+    w.entity(cat!("SHAPE_DEFINITION_REPRESENTATION(#7,#", rep, ")"));
+    w.data.push_str("ENDSEC;\nEND-ISO-10303-21;\n");
+    if w.data.len() > BYTE_LIMIT {
+        return Err(st("STEP: model exceeds 32 MiB"));
+    }
+    Ok(w.data.into_bytes())
+}
