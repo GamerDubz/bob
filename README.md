@@ -211,6 +211,13 @@ and one failure does not stop the rest. Through MCP, one `eval` call takes the s
 bob eval --out-dir out --variant w=0.8 --variant 'w=1.6;top="steel"' table.pipe chair.pipe
 ```
 
+**STEP handoff:** `bob eval --out part.step script.pipe` writes the last part as a planar B-rep
+in millimetres, using the script's units (metres by default). `--scene` writes separate named solids
+at their existing positions, not a CAD assembly tree. Each part needs one closed, consistently wound
+shell with positive volume. The writer keeps the mesh triangles, so even a cylinder is faceted.
+It has no STEP import, materials, analytic surface reconstruction, or mesh repair. Exports are
+limited to 40,000 triangles, 32 MiB, and finite coordinates within one kilometre of the origin per axis.
+
 In a scene GLB, copies from one `inst` call share a mesh and material. Each copy keeps its own
 node name and transform. Bob bakes a stretched copy separately when the stretch could change
 crease angles or how a non-planar quad splits into triangles.
